@@ -71,7 +71,13 @@ COMPANY_HINT_KEYWORDS = (
     "organisation",
 )
 PHONE_LABEL_PATTERN = re.compile(
-    r"(?i)^\s*(?:mobile|mob|phone(?:\s+no)?|contact(?:\s+no)?|tel|telephone|m|t)\s*:"
+    r"(?i)^\s*(?:\(\s*mobile\s*\)\s*:|(?:mobile|mob|phone(?:\s+no)?|contact(?:\s+no)?|tel(?:\s+no)?|telephone|m|t)\s*:?)"
+)
+MOBILE_LABEL_PATTERN = re.compile(
+    r"(?i)(?:^|[|;])\s*(?:\(\s*mobile\s*\)\s*:?|(?:mobile|mob|m)\s*:)\s*"
+)
+GENERAL_PHONE_LABEL_PATTERN = re.compile(
+    r"(?i)(?:^|[|;])\s*(?:phone(?:\s+no)?|contact(?:\s+no)?|tel(?:\s+no)?|telephone|t)\s*:\s*"
 )
 PHONE_DISPLAY_CLEANUP_PATTERN = re.compile(r"\s+")
 NORMALIZED_PHONE_PATTERN = re.compile(r"\D")
@@ -89,6 +95,10 @@ NON_PHONE_KEYWORDS = (
     "bill",
     "quotation",
     "quote",
+    "reference",
+    "ticket",
+    "case",
+    "po no",
 )
 ADDRESS_KEYWORDS = (
     "sector", "phase", "industrial area", "nagar", "colony", "building",
@@ -108,6 +118,16 @@ ADDRESS_KEYWORDS = (
     "ave",
     "ln",
     "dr",
+)
+ADDRESS_LABEL_PATTERN = re.compile(
+    r"(?i)^\s*(?:address|office|registered\s+office|corporate\s+office|venue|location|city)\s*:\s*(.*)$"
+)
+INTERNAL_SIGNATURE_MARKERS = (
+    "@itsipl.com",
+    "i. t. solutions india private limited",
+    "it solutions india private limited",
+    "d-88/5, okhla industrial area",
+    "91-11-47695000",
 )
 
 DESIGNATION_KEYWORDS: dict[str, str] = {
@@ -429,6 +449,29 @@ class EmailExtractionEngine:
         """Return whether a line contains a customer contact label."""
         return bool(PHONE_LABEL_PATTERN.match(line))
 
+    def _phone_from_label(self, line: str, label_pattern: re.Pattern[str]) -> list[str]:
+        """Return phone candidates following a particular label on one line."""
+        candidates: list[str] = []
+        all_labels = sorted(
+            [match for pattern in (MOBILE_LABEL_PATTERN, GENERAL_PHONE_LABEL_PATTERN) for match in pattern.finditer(line)],
+            key=lambda match: match.start(),
+        )
+        for label in label_pattern.finditer(line):
+            end = next((match.start() for match in all_labels if match.start() > label.start()), len(line))
+            segment = line[label.end():end]
+            match = PHONE_PATTERN.search(segment)
+            if not match:
+                continue
+            value = match.group().strip(" .,:;|")
+            extension = re.search(
+                r"(?i)\(?\s*(?:ext|extension)\s*:?\s*(\d{1,6})\s*\)?",
+                segment[match.end():],
+            )
+            if extension:
+                value = f"{value} Ext: {extension.group(1)}"
+            candidates.append(value)
+        return candidates
+
     def _line_has_non_phone_signal(self, line: str) -> bool:
         """Return whether a line likely contains an ID, date, PIN, or invoice value."""
         lowered_line = line.lower()
@@ -460,7 +503,9 @@ class EmailExtractionEngine:
 
         try:
             lines = [line for line in self._iter_lines(text) if not self._is_boilerplate(line)]
-            phones = self._collect_phone_candidates(lines, prefer_labelled=True)
+            mobile_phones = [phone for line in lines for phone in self._phone_from_label(line, MOBILE_LABEL_PATTERN)]
+            labelled_phones = [phone for line in lines for phone in self._phone_from_label(line, GENERAL_PHONE_LABEL_PATTERN)]
+            phones = mobile_phones or labelled_phones
             if not phones:
                 phones = self._collect_phone_candidates(lines, prefer_labelled=False)
 
@@ -469,13 +514,18 @@ class EmailExtractionEngine:
                 context = next((line for line in lines if candidate in line), "").lower()
                 if any(word in context for word in ("po", "invoice", "ticket", "order", "case", "reference", "serial", "otp", "toll-free", "toll free")):
                     continue
-                normalized = self._normalize_phone_number(candidate)
-                digits = re.sub(r"\D", "", candidate)
-                labelled_landline = self._line_has_phone_label(context) and bool(
-                    re.fullmatch(r"0\d{2,4}[\s.-]?\d{6,8}", candidate.strip())
+                base_candidate = re.sub(r"(?i)\s+ext\s*:\s*\d{1,6}\s*$", "", candidate)
+                normalized = self._normalize_phone_number(base_candidate)
+                digits = re.sub(r"\D", "", base_candidate)
+                labelled_landline = bool(labelled_phones) and bool(
+                    re.fullmatch(r"0\d{2,4}[\s.-]?\d{6,8}", base_candidate.strip())
                 )
-                if (normalized or labelled_landline) and (
+                labelled_international = bool(labelled_phones) and base_candidate.strip().startswith(("+", "91")) and 10 <= len(digits) <= 15
+                if re.sub(r"\D", "", base_candidate) == "911147695000":
+                    continue
+                if (normalized or labelled_landline or labelled_international) and (
                     labelled_landline
+                    or labelled_international
                     or not digits.startswith("91") and not (len(digits) == 10 and digits[:1] not in "6789")
                     or digits[-10:][:1] in "6789"
                 ):
@@ -650,16 +700,29 @@ class EmailExtractionEngine:
 
         try:
             lines = [line for line in self._iter_lines(text) if not self._is_boilerplate(line)]
-            for line in lines:
-                lowered_line = line.lower()
-                if self._is_boilerplate(line):
+            for start, line in enumerate(lines):
+                label = ADDRESS_LABEL_PATTERN.match(line)
+                if not label:
                     continue
-                if "itsipl" in lowered_line or "i. t. solutions india" in lowered_line:
-                    continue
-                candidate = line.split(":", 1)[1].strip() if ":" in line else line
-                if lowered_line.startswith(("address:", "location:", "office:")):
-                    if self._valid_postal_address(candidate):
-                        return candidate
+                block = [label.group(1).strip(" ,")] if label.group(1).strip(" ,") else []
+                candidate = ", ".join(part for part in block if part)
+                labelled_city_country_pin = bool(
+                    re.search(r"[A-Za-z]", candidate)
+                    and re.search(r"\b\d{6}\b", candidate)
+                    and re.search(r"(?i)\b(?:India|USA|United States|UK|United Kingdom)\b", candidate)
+                )
+                if self._valid_postal_address(candidate) or labelled_city_country_pin:
+                    return self._clean_text(candidate)
+                for adjacent in lines[start + 1:start + 6]:
+                    if self._address_block_stop(adjacent):
+                        break
+                    block.append(adjacent.strip(" ,"))
+                    combined = ", ".join(part for part in block if part)
+                    if re.search(r"\b\d{6}\b", combined) and self._valid_postal_address(combined):
+                        return self._clean_text(combined)
+                candidate = ", ".join(part for part in block if part)
+                if self._valid_postal_address(candidate):
+                    return self._clean_text(candidate)
 
             for start in range(len(lines)):
                 first_line = lines[start].lower()
@@ -669,8 +732,7 @@ class EmailExtractionEngine:
                     continue
                 block: list[str] = []
                 for line in lines[start:start + 5]:
-                    lowered_line = line.lower()
-                    if EMAIL_PATTERN.search(line) or any(label in lowered_line for label in ("phone:", "mobile:", "tel:")):
+                    if self._address_block_stop(line):
                         break
                     block.append(line.strip(" ,"))
                 if len(block) >= 2:
@@ -707,11 +769,38 @@ class EmailExtractionEngine:
             LOGGER.exception("Address extraction failed: %s", exc)
             return ""
 
+    def _address_block_stop(self, line: str) -> bool:
+        """Stop a postal block before unrelated identity, transport, or legal text."""
+        lowered = line.strip().lower()
+        return bool(
+            EMAIL_PATTERN.search(line)
+            or MOBILE_LABEL_PATTERN.search(line)
+            or GENERAL_PHONE_LABEL_PATTERN.search(line)
+            or re.match(r"^(?:from|to|cc|subject|sent)\s*:", lowered)
+            or re.match(r"^(?:dear|hi|hello)\b", lowered)
+            or any(marker in lowered for marker in QUOTE_MARKERS)
+            or self._is_boilerplate(line)
+        )
+
+    def _external_evidence_text(
+        self, cleaned_text: str, signature: str, block_text: str, graph_sender_email: str
+    ) -> str:
+        """Choose field evidence associated with the authoritative external sender."""
+        if config.is_internal_email(graph_sender_email):
+            return ""
+        candidates = [block_text, signature, cleaned_text]
+        for candidate in candidates:
+            lowered = candidate.lower()
+            if not candidate or any(marker in lowered for marker in INTERNAL_SIGNATURE_MARKERS):
+                continue
+            return candidate
+        return ""
+
     def extract_location(self, text: str, address: str = "") -> str:
         """Extract location only from explicit labels or strong postal structure."""
         for line in self._iter_lines(text):
             match = re.match(
-                r"(?i)^(?:location|city|office|address|registered\s+office|corporate\s+office)\s*:\s*(.{2,160})$",
+                r"(?i)^(?:location|city|office|address|registered\s+office|corporate\s+office|venue)\s*:\s*(.{2,240})$",
                 line,
             )
             if match:
@@ -732,26 +821,48 @@ class EmailExtractionEngine:
         value = self._clean_text(value).strip(" ,;.-")
         if not value or EMAIL_PATTERN.search(value) or re.search(r"https?://", value, re.I):
             return ""
-        value = re.sub(r"(?i)\s*,?\s*(?:India|USA|United States|UK|United Kingdom)\s*$", "", value)
-        value = re.sub(r"\s+\d{3}[\s-]?\d{3}\s*$", "", value).strip(" ,;.-")
-        parts = [part.strip(" ,;.-") for part in value.split(",") if part.strip(" ,;.-")]
-        if not parts:
+        country_city = re.search(
+            r"(?i)([A-Za-z][A-Za-z .'-]{1,60})\s*-\s*(?:India|USA|United States|UK|United Kingdom)\s*-\s*\d{6}\b",
+            value,
+        )
+        if country_city:
+            return self._clean_text(country_city.group(1)).strip(" ,;.-")
+        pin = re.search(r"(?<!\d)\d{6}(?!\d)", value)
+        if not pin:
+            parts = [part.strip(" ,;.-") for part in value.split(",") if part.strip(" ,;.-")]
+            if len(parts) <= 2 and all(re.fullmatch(r"[A-Za-z][A-Za-z .'-]{1,80}", part) for part in parts):
+                return ", ".join(parts)
             return ""
-        if len(parts) == 1:
-            return parts[0] if re.fullmatch(r"[A-Za-z][A-Za-z .'-]{1,80}", parts[0]) else ""
-        city, state = parts[-2:]
-        if re.fullmatch(r"[A-Za-z][A-Za-z .'-]{1,80}", city) and re.fullmatch(
-            r"[A-Za-z][A-Za-z .'-]{1,80}", state
-        ):
-            return f"{city}, {state}"
-        return ""
+        before = value[:pin.start()].strip(" ,;.-")
+        after = re.sub(
+            r"(?i)^(?:,\s*)?(?:India|USA|United States|UK|United Kingdom)\b",
+            "",
+            value[pin.end():],
+        ).strip(" ,;.-")
+        before_parts = [part.strip(" ,;.-") for part in before.split(",") if part.strip(" ,;.-")]
+        if not before_parts:
+            return ""
+        city = before_parts[-1]
+        city = re.sub(r"(?i)^(?:city|location|venue)\s*:\s*", "", city).strip(" ,;.-")
+        address_word = lambda part: any(
+            re.search(rf"\b{re.escape(keyword)}\b", part.lower()) for keyword in ADDRESS_KEYWORDS
+        )
+        if not re.fullmatch(r"[A-Za-z][A-Za-z .'-]{1,80}", city) or address_word(city):
+            return ""
+        if after and re.fullmatch(r"[A-Za-z][A-Za-z .'-]{1,80}", after):
+            return f"{city}, {after}"
+        if len(before_parts) >= 2:
+            previous = before_parts[-2]
+            if re.fullmatch(r"[A-Za-z][A-Za-z .'-]{1,80}", previous) and not address_word(previous):
+                return f"{previous}, {city}"
+        return city
 
     def _valid_postal_address(self, value: str) -> bool:
         """Accept only address-like text, never labels or disclaimer sentences."""
         if not value or self._is_boilerplate(value):
             return False
         lowered = value.lower()
-        if "itsipl" in lowered or "i. t. solutions india" in lowered:
+        if any(marker in lowered for marker in INTERNAL_SIGNATURE_MARKERS):
             return False
         if lowered.strip() in {"location", "privacy statement"}:
             return False
@@ -797,8 +908,15 @@ class EmailExtractionEngine:
             selected_contact = next((contact for contact in contacts if contact["email"].lower() == selected_email["email"].lower()), {})
             block_text = selected_contact.get("block", "")
             analysis_text = signature or block_text or cleaned_text
-            mobile_text = signature if self.extract_mobile_numbers(signature) else (block_text or cleaned_text)
-            mobile_numbers = self.extract_mobile_numbers(mobile_text)
+            external_evidence = self._external_evidence_text(
+                cleaned_text, signature, block_text, graph_sender_email
+            )
+            mobile_numbers = self.extract_mobile_numbers(external_evidence)
+            cleaned_is_external_safe = not any(
+                marker in cleaned_text.lower() for marker in INTERNAL_SIGNATURE_MARKERS
+            )
+            if not mobile_numbers and cleaned_is_external_safe:
+                mobile_numbers = self.extract_mobile_numbers(cleaned_text)
             contact_name = selected_contact.get("name", "") or self.extract_contact_person_name(signature)
             graph_person_used = False
             if (
@@ -823,8 +941,10 @@ class EmailExtractionEngine:
                 org_source = ""
             else:
                 org_source = "signature" if signature else "body"
-            address = self.extract_address(analysis_text)
-            location = self.extract_location(analysis_text, address)
+            address = self.extract_address(external_evidence)
+            if not address and cleaned_is_external_safe:
+                address = self.extract_address(cleaned_text)
+            location = self.extract_location(external_evidence, address)
             designation = self.extract_designation(analysis_text)
             subject = self.extract_subject(cleaned_text)
 

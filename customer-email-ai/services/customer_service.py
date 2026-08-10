@@ -60,6 +60,13 @@ def iter_customer_export_rows(
         yield to_export_rows(rows)
 
 
+def count_customer_export_rows(
+    user_id: str | None = None, *, source: str = "", status: str = "", search: str = ""
+) -> int:
+    """Count rows eligible for an export without loading them."""
+    return database.count_customers(user_id, source=source, status=status, search=search)
+
+
 def to_export_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Convert database rows into the single business export schema."""
     return [to_business_output(row) for row in rows]
