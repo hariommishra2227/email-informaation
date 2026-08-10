@@ -9,7 +9,7 @@ IMPORT_ERROR: Exception | None = None
 try:
     from excel_exporter import EXCEL_FILE_NAME
     from services.customer_service import get_customer_page, to_business_output, BUSINESS_COLUMNS
-    from services.export_service import cleanup_export, create_large_csv_export, create_large_excel_export
+    from services.export_service import ExportLimitExceeded, cleanup_export, create_large_csv_export, create_large_excel_export
     from storage import database
 except Exception as exc:  # pragma: no cover
     IMPORT_ERROR = exc
@@ -98,6 +98,9 @@ def render(user_id: str) -> None:
         )
         excel_data = export_path.read_bytes()
         csv_data = csv_path.read_bytes()
+    except ExportLimitExceeded as exc:
+        st.error(str(exc))
+        return
     finally:
         if export_path is not None:
             cleanup_export(export_path)

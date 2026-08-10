@@ -614,6 +614,21 @@ def iter_customers(
             return
 
 
+def count_customers(
+    user_id: str | None = None,
+    *,
+    source: str = "",
+    status: str = "",
+    search: str = "",
+) -> int:
+    """Count matching contacts using the same mailbox-scoped filters as export."""
+    with db_session() as session:
+        query, _ = _contacts_query(
+            session, user_id, source=source, status=status, search=search
+        )
+        return int(session.scalar(select(func.count()).select_from(query.order_by(None).subquery())) or 0)
+
+
 def list_outlook_message_rows(
     user_id: str,
     *,

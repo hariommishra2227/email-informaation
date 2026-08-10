@@ -21,7 +21,7 @@ try:
     from repository import EmailSyncRepository
     from services import graph_auth, graph_client
     from services.customer_service import get_customer_page, get_customers, to_export_rows, to_business_output, BUSINESS_COLUMNS
-    from services.export_service import cleanup_export, create_large_excel_export
+    from services.export_service import ExportLimitExceeded, cleanup_export, create_large_excel_export
     from services.email_processor import process_outlook_message
     from storage import database
     from workers.job_handler import enqueue_email_sync
@@ -634,10 +634,29 @@ def _render_excel_export(user_id: str, label: str = "Download Customer Excel") -
         st.button(label, disabled=True, use_container_width=True)
         st.caption("Extract customer emails first to enable Excel download.")
         return
+    total = int(page.get("total", len(page["rows"])))
+    if total > config.EXPORT_MAX_RECORDS:
+        st.error(
+            f"{total:,} records are available, exceeding the configured export maximum of "
+            f"{config.EXPORT_MAX_RECORDS:,}. Use a date filter or raise EXPORT_MAX_RECORDS."
+        )
+        return
+    st.info(f"Preparing Customer Excel for {total:,} records…")
+    progress = st.progress(0.0) if total and hasattr(st, "progress") else None
+
+    def update_progress(written: int) -> None:
+        if progress is not None:
+            progress.progress(min(1.0, written / total))
+
     export_path = None
     try:
-        export_path = create_large_excel_export(user_id, source="Outlook")
+        export_path = create_large_excel_export(
+            user_id, source="Outlook", progress_callback=update_progress
+        )
         data = export_path.read_bytes()
+    except ExportLimitExceeded as exc:
+        st.error(str(exc))
+        return
     finally:
         if export_path is not None:
             cleanup_export(export_path)

@@ -115,4 +115,4 @@ def test_outlook_page_labels_inbox_as_preview_and_customer_export() -> None:
     assert "Select All Emails" in source
     assert "Clear All" in source
     assert "Extract customer emails first to enable Excel download." in source
-    assert 'create_large_excel_export(user_id, source="Outlook")' in source
+    assert 'user_id, source="Outlook", progress_callback=update_progress' in source

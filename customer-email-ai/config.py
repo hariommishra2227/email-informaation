@@ -151,8 +151,11 @@ AWS_SQS_QUEUE_URL = _secret_value("AWS_SQS_QUEUE_URL", "").strip()
 TOKEN_CACHE_ENCRYPTION_KEY = _secret_value("TOKEN_CACHE_ENCRYPTION_KEY", "").strip()
 LOG_LEVEL = _secret_value("LOG_LEVEL", "INFO").strip().upper() or "INFO"
 LOCAL_ATTACHMENT_DIR = Path(_secret_value("LOCAL_ATTACHMENT_DIR", str(BASE_DIR / "local_attachments")))
-EXPORT_LIMIT = int(_secret_value("EXPORT_LIMIT", "100000") or "100000")
-EXPORT_CHUNK_SIZE = int(_secret_value("EXPORT_CHUNK_SIZE", "1000") or "1000")
+EXPORT_MAX_RECORDS = int(_secret_value("EXPORT_MAX_RECORDS", _secret_value("EXPORT_LIMIT", "100000")) or "100000")
+EXPORT_BATCH_SIZE = int(_secret_value("EXPORT_BATCH_SIZE", _secret_value("EXPORT_CHUNK_SIZE", "1000")) or "1000")
+# Backward-compatible names for existing deployments and integrations.
+EXPORT_LIMIT = EXPORT_MAX_RECORDS
+EXPORT_CHUNK_SIZE = EXPORT_BATCH_SIZE
 DB_POOL_SIZE = int(_secret_value("DB_POOL_SIZE", "5") or "5")
 DB_MAX_OVERFLOW = int(_secret_value("DB_MAX_OVERFLOW", "10") or "10")
 
@@ -163,6 +166,10 @@ def validate_runtime_config() -> None:
         raise RuntimeError("EMAIL_FETCH_BATCH_SIZE must be between 1 and 999.")
     if EMAIL_PROCESS_BATCH_SIZE <= 0 or EMAIL_PROCESS_BATCH_SIZE > 1000:
         raise RuntimeError("EMAIL_PROCESS_BATCH_SIZE must be between 1 and 1000.")
+    if EXPORT_BATCH_SIZE <= 0:
+        raise RuntimeError("EXPORT_BATCH_SIZE must be greater than zero.")
+    if EXPORT_MAX_RECORDS <= 0:
+        raise RuntimeError("EXPORT_MAX_RECORDS must be greater than zero.")
     if JOB_BACKEND not in {"local", "sqs"}:
         raise RuntimeError("JOB_BACKEND must be local or sqs.")
     if STORAGE_BACKEND not in {"local", "s3"}:
